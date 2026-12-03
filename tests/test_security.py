@@ -121,3 +121,24 @@ def test_token_endpoint_is_rate_limited(client):
     ]
     assert codes[:5] == [401] * 5
     assert 429 in codes
+
+
+def test_scan_detections_become_one_alert_per_pair(authed_client, db_session, a_real_interface, monkeypatch):
+    def scan(src, dst):
+        return {
+            "source_ip": src, "destination_ip": dst, "protocol": "6", "distinct_ports": 331,
+            "flows": 463, "no_reply_flows": 113, "severity": "anomaly", "score": 1.0,
+        }
+
+    _fake_analyze(monkeypatch, {
+        "prediction": "ATTACK", "confidence": 0.83, "severity": "anomaly",
+        "source_ip": "172.17.0.1", "destination_ip": "172.17.0.2", "protocol": "6",
+        "flows_analyzed": 512, "detectors": ["random_forest", "port_scan"],
+        "scans": [scan("172.17.0.1", "172.17.0.2"), scan("172.17.0.1", "172.17.0.3")],
+    })
+    resp = authed_client.post("/analyze/", json={"interface": a_real_interface})
+    assert resp.status_code == 200
+    assert resp.json()["detectors"] == ["random_forest", "port_scan"]
+    # two scanned targets -> two alerts; the model's flow is the same pair as the
+    # first scan, so it is not stored a second time
+    assert db_session.query(Alert).count() == 2
