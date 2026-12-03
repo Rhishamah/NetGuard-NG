@@ -191,24 +191,48 @@ rather than a failure of the algorithm in general.
 
 ## 5. Known limitations
 
-- **Live traffic compatibility:** the trained models expect CICFlowMeter's
-  84-feature flow schema. A working bridge from live-captured traffic
-  (via the Python `cicflowmeter` package) to this schema has been built
-  and validated — see `notes.md` for full details. Two measurement-
-  convention mismatches between the live tool and the original training
-  data were identified and fixed (duration units in seconds vs.
-  microseconds; packet length including vs. excluding IP/TCP headers).
-  Validated against a real `nmap` port scan of a Docker-hosted target:
-  **69 of 87 genuine scan-direction flows (79%) correctly detected**,
-  at ~0.82 confidence. The remaining 21% are flows with zero backward
-  packets (no response received from the target) — a real information
-  limitation (these flows carry no bidirectional signal for the model
-  to use), not a remaining bug in the mapping pipeline.
-- **Dataset age:** CICIDS 2017 was captured in a lab setting years ago.
-  Real-world traffic patterns and attack tooling have evolved since; the
-  model's strong benchmark performance doesn't guarantee equivalent
-  performance against novel, modern attack techniques.
-- **Class imbalance in Botnet labels:** with under 1% of training data
-  labeled Botnet/Botnet-Attempted, the model likely has weaker detection
-  recall for this specific attack type compared to Portscan/DDoS, which
-  are much better represented.
+- **Live traffic compatibility.** The trained models expect CICFlowMeter's
+  84-feature flow schema. `model/live_bridge.py` maps live captures from the
+  Python `cicflowmeter` package onto that schema and corrects two measurement
+  differences between the live tool and the training data: duration/timing
+  units (seconds vs. microseconds) and packet-length convention (the live
+  tool's features include header bytes; the training data appears to count
+  payload only). The packet-length correction subtracts an empirically
+  calibrated 40 bytes per packet beyond the tool's reported TCP header length.
+  That constant was tuned on one early capture, so it is a calibration result,
+  not independent validation. See `notes.md` for the diagnostic history.
+- **Live capture must not drop packets.** Scapy sets the capture socket's
+  receive buffer to 64 KiB, which holds about 160 packets; a port scan arrives
+  as a burst of about 2,000, so the default capture kept roughly 8% of one scan
+  (80 of 1,000 flows). `scripts/flowmeter_capture.py` raises the buffer to
+  16 MiB (the host's `net.core.rmem_max` must allow it). Results recorded
+  before this fix described a lossy capture and were revised; see
+  `EVALUATION.md`.
+- **Evaluation summary** (full method and tables in `EVALUATION.md`). On one
+  complete capture of an nmap SYN scan against a Docker-hosted DVWA container,
+  all 1,000 scan-direction flows were flagged by the Random Forest (median
+  attack probability 0.82), and the port-count detector reported 1,000 distinct
+  ports from the scanning source. An offline replay of the same scan gave the
+  same result (1000 of 1000, median 0.80). A 167-flow benign baseline (HTTP and
+  ICMP to the same container) had 0 false positives. This is a single scan
+  against one target.
+- **Scans where the target never replies are untested.** Only 2 of 159,066
+  Portscan flows in the Friday file (0.0013%) have zero backward packets, so
+  the model has effectively never seen a scan without replies and would be
+  expected to miss a scan of ports that silently drop packets. A rule-based
+  per-source port-count detector (`model/scan_detector.py`) does not depend on
+  replies and is intended to cover this case; neither has been tested against
+  genuinely dropping ports. (Earlier "no reply" results were artifacts of the
+  lossy capture, not real filtered ports.)
+- **Flow Bytes/s unit fix.** An earlier version of `live_bridge.py` recomputed
+  `Flow Bytes/s` with a factor-of-1,000,000 unit error (bytes per microsecond
+  instead of per second). It is fixed and unit-tested. It changed nothing on
+  the scan captures or the benign baseline that were scored with and without
+  it, because those flows carry almost no payload, so no capture has yet
+  exercised the fix.
+- **Narrow validation.** Only nmap SYN scans against one lab target were
+  tested end to end. TCP-connect scans, UDP scans, slow scans, DDoS-style
+  floods and higher-volume benign traffic are untested, and the model was
+  trained on a single day (Friday) of CICIDS 2017.
+- **Isolation Forest is not used by the API.** Only the Random Forest (plus
+  the port-count detector) is used when analyzing a capture.
