@@ -40,6 +40,15 @@ sudo setcap cap_net_raw,cap_net_admin+eip $(readlink -f .venv/bin/python)
 Why `setcap` instead of `sudo`: it grants only raw-socket capture rights to this
 project's interpreter, rather than running the whole app as root.
 
+Raise the kernel's cap on capture-socket buffers (a port scan is a burst of
+about 2,000 packets in 0.2 s, and a small buffer drops most of it; see section 5):
+
+```bash
+sudo sysctl -w net.core.rmem_max=33554432
+# to keep it across reboots:
+echo "net.core.rmem_max=33554432" | sudo tee /etc/sysctl.d/99-netguard.conf
+```
+
 ---
 
 ## 2. Start the target lab
@@ -62,7 +71,7 @@ Use this to confirm capture works before debugging the API.
 **Terminal 1** (no sudo):
 
 ```bash
-cicflowmeter -i docker0 -c data/manual_test.csv
+uv run python scripts/flowmeter_capture.py -i docker0 -c data/manual_test.csv
 ```
 
 **Terminal 2**, while Terminal 1 is running:
@@ -163,7 +172,8 @@ section 3.
 | `getcap` prints nothing | Capability not set, or the venv interpreter changed. Re-run `setcap`. |
 | Venv resolves to `anaconda3` | Rebuild with an explicit version: `uv venv --python 3.13.13` |
 | `passlib` / `bcrypt` error on hashing | Pin `bcrypt<4.0` (`uv add "bcrypt<4.0"`) |
-| `cicflowmeter` crashes with `'bool' object has no attribute 'split'` | Library bug: `create_sniffer()` must be called with keyword arguments in `sniffer.py`'s `main()`. See `notes.md`. |
+| `cicflowmeter` crashes with `'bool' object has no attribute 'split'` | Library bug in the packaged CLI (positional arguments). `scripts/flowmeter_capture.py` avoids it, so use that instead of the `cicflowmeter` command. See `notes.md`. |
+| A scan shows only a fraction of its ports in the capture (for example ~80 of 1,000) | The capture socket's buffer overflowed during the burst. Scapy sets it to `conf.bufsize` (64 KiB), ignoring `rmem_default`. Capture with `scripts/flowmeter_capture.py` (16 MiB) and make sure `net.core.rmem_max` is at least that (section 1). |
 | Port 8000 already in use | `pkill -f uvicorn`, then restart |
 | `model/trained/` is empty | Models are gitignored. Download `friday.csv` to `data/cicids2017/` and run `uv run python -m model.detector` |
 | API restarts mid-capture | Run uvicorn without `--reload` while testing capture endpoints |
