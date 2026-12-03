@@ -147,25 +147,35 @@ fundamental limit or fixable is untested.
 
 ---
 
-## Update (November 2026): later results and one bug
+## Update (November 2026): capture loss, corrected results and one bug
 
-The result above is the original calibration capture (87 scan-direction
-flows). Later work, with details in `EVALUATION.md`:
+Details and tables are in `EVALUATION.md`. In short:
 
-- **Fresh captures** (fixed code): three nmap SYN scans flagged 347/463,
-  346/483 and 348/453 scan-direction flows; 99% of flows with a reply, 0 of
-  351 flows with no reply. A 167-flow benign baseline had 0 false positives.
-- **Why no-reply flows are missed:** only 2 of 159,066 Portscan flows in
-  `friday.csv` have zero backward packets, so the model never learned that
-  pattern. This confirms the training-data explanation; it is still untested
-  whether extra features or retraining would fix it.
+- **Live capture was dropping about 90% of a port scan.** `tcpdump` saw all 1000
+  SYNs of one `nmap -p 1-1000` scan (0 kernel drops) and an offline replay of
+  that pcap gave 1000 flows, but live `cicflowmeter` produced 80. Raising
+  `net.core.rmem_default` changed nothing, because Scapy sets the capture
+  socket's receive buffer itself, to `conf.bufsize` (64 KiB, about 160 packets).
+  `scripts/flowmeter_capture.py` raises it to 16 MiB; with that (and
+  `net.core.rmem_max` raised to allow it) a live capture produced 1000 flows.
+- **What that changes in the notes above.** The calibration capture (69 of 87
+  flows) and the later `scan_01` to `scan_03` captures (72-77% flagged, "0 of
+  351 no-reply flows") came from the lossy capture path. On a complete capture,
+  1000 of 1000 scan flows are flagged (median 0.82). The "no reply" flows in
+  the lossy captures were mostly SYNs whose resets the sniffer had dropped, so
+  they say nothing about scans of ports that genuinely drop packets. The
+  training-data finding still stands: only 2 of 159,066 Portscan flows in
+  `friday.csv` have zero backward packets, so a real no-reply scan is an
+  expected weakness (untested).
+- **The wrapper also avoids the positional-argument bug** described at the top
+  of this file: it calls `create_sniffer()` with keyword arguments, so the
+  untracked `.venv` patch is no longer needed for captures made through the
+  project's scripts.
 - **Bug fixed:** `fix_packet_length_headers()` recomputed `Flow Bytes/s` using
   `Flow Duration` after it had already been converted to microseconds, making
   the value 1,000,000x too small. It now converts to bytes per second
   explicitly. No scan or baseline result changed, because those flows carry
-  almost no payload. A larger-payload benign capture is still needed to
-  exercise the fix.
-- **Note on `data/manual_test.csv`:** it is a later, larger capture (451
+  almost no payload.
+- **Note on `data/manual_test.csv`:** a later, larger, lossy capture (451
   scan-direction flows, 345 flagged), not the original 87-flow calibration
   capture.
-
