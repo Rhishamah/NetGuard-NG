@@ -58,14 +58,9 @@ def detect_target(container: str, fallback: str = "172.17.0.2") -> str:
     return fallback
 
 
-def find_cicflowmeter() -> str:
-    local = Path(sys.executable).parent / "cicflowmeter"
-    if local.exists():
-        return str(local)
-    found = shutil.which("cicflowmeter")
-    if found:
-        return found
-    sys.exit("cicflowmeter not found. Run this script with `uv run` from the project.")
+# Capture goes through our wrapper (16 MiB socket buffer), not the bare
+# `cicflowmeter` CLI, which drops most of a burst such as a port scan.
+FLOWMETER_SCRIPT = Path(__file__).resolve().parent / "flowmeter_capture.py"
 
 
 def check_capability() -> None:
@@ -203,7 +198,7 @@ def main() -> None:
         out.parent.mkdir(exist_ok=True)
         log_path = out.with_suffix(".log")
         log = open(log_path, "w")
-        proc = subprocess.Popen([find_cicflowmeter(), "-i", args.interface, "-c", str(out)],
+        proc = subprocess.Popen([sys.executable, str(FLOWMETER_SCRIPT), "-i", args.interface, "-c", str(out)],
                                 stdout=log, stderr=subprocess.STDOUT)
         try:
             print(f"Capture started, warming up {args.warmup}s...")
