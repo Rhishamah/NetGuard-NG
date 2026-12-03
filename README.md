@@ -16,39 +16,50 @@ as alerts.
 
 ```mermaid
 flowchart LR
-    A[Network interface<br/>e.g. docker0] --> B[cicflowmeter<br/>flow CSV]
+    A[Network interface<br/>e.g. docker0] --> B[flowmeter_capture.py<br/>cicflowmeter, 16 MiB buffer<br/>flow CSV]
     B --> C[live_bridge.py<br/>column mapping, unit and<br/>packet-length corrections]
     C --> D[Random Forest<br/>trained on CICIDS 2017]
-    D --> E[analyzer.py<br/>top flow + metadata]
+    B --> S[scan_detector.py<br/>distinct ports per source]
+    D --> E[analyzer.py<br/>combine detectors + metadata]
+    S --> E
     E --> F[FastAPI<br/>JWT auth, rate limits]
     F --> G[(SQLite alerts)]
     F -. planned .-> H[React dashboard]
 ```
 
-1. **Capture:** the API runs `cicflowmeter` on a chosen interface for a fixed
-   window (default 60 s) and stops it cleanly so the CSV is flushed.
+1. **Capture:** the API runs `scripts/flowmeter_capture.py` (a wrapper around
+   `cicflowmeter` with a 16 MiB socket buffer, so bursts such as port scans are
+   not dropped) on a chosen interface for a fixed window (default 60 s) and
+   stops it cleanly so the CSV is flushed.
 2. **Bridge:** live flows differ numerically from the Java CICFlowMeter that
    built CICIDS 2017. `live_bridge.py` maps column names and corrects two
    confirmed differences (timing units and packet-length convention).
 3. **Score:** the Random Forest labels each flow benign or attack and gives an
    attack probability.
-4. **Report:** the API returns the highest-confidence flow with its metadata
-   and stores an alert when the result is an attack.
+4. **Detect scans:** a rule-based detector counts the distinct destination
+   ports each source touches on each target within a 10-second window (20 or
+   more is flagged). It works whether or not the target replies, which covers
+   the Random Forest's blind spot.
+5. **Report:** the capture is `ATTACK` if either detector fires. The API
+   returns the top result with its metadata and stores one alert per scanning
+   pair, plus one for a Random Forest detection on a different pair.
 
 ## Results (summary)
 
 Tested against nmap SYN scans (`-sS -p 1-1000`) of a local DVWA Docker
-container. Full method, tables and caveats: [EVALUATION.md](EVALUATION.md).
+container. Method, caveats and the history of corrected numbers:
+[EVALUATION.md](EVALUATION.md).
 
 | Test | Result |
 |---|---|
-| Fresh scans, scan-direction flows flagged | 72-77% (three captures, 453-483 flows each) |
-| Flows where the target replied | ~99% flagged |
-| Flows with no reply from the target | 0 of 351 flagged (known blind spot) |
-| Benign baseline (167 flows: HTTP, login, ping) | 0 false positives |
+| One scan, captured live (all 1,000 probes recorded) | 1000 of 1000 flows flagged by the Random Forest (median attack probability 0.82); the port-count detector reported 1,000 distinct ports from the scanning source |
+| The same scan, replayed offline from a pcap | 1000 of 1000 flows flagged (median 0.80) |
+| Benign baseline (167 flows: HTTP, login, ping) | 0 false positives from either detector |
 
-Every scan run was detected at the capture level (`POST /analyze` returned
-`ATTACK`). Only SYN scans against one lab target have been validated.
+The complete-capture result comes from a single scan, and only SYN scans
+against one lab target have been validated. Results from earlier captures that
+dropped most of the scan were corrected; see
+[EVALUATION.md](EVALUATION.md#capture-loss-how-earlier-results-were-revised).
 
 ## Tech stack
 
@@ -97,7 +108,17 @@ the project's Python interpreter only:
 sudo setcap cap_net_raw,cap_net_admin+eip $(readlink -f .venv/bin/python)
 ```
 
-**4. Run the API** (as your normal user, not with `sudo`):
+**4. Allow a large capture buffer.** A port scan is a burst of about 2,000
+packets in 0.2 s, which the default socket buffer cannot hold; the capture
+wrapper asks for 16 MiB and the kernel caps that at `net.core.rmem_max`:
+
+```bash
+sudo sysctl -w net.core.rmem_max=33554432
+# to keep it across reboots:
+echo "net.core.rmem_max=33554432" | sudo tee /etc/sysctl.d/99-netguard.conf
+```
+
+**5. Run the API** (as your normal user, not with `sudo`):
 
 ```bash
 uv run uvicorn api.main:app
@@ -119,7 +140,7 @@ All routes except `/`, `/status` and `/token` need a bearer token.
 | `POST /capture/start`, `POST /capture/stop`, `GET /capture/status` | Start, stop and inspect a background capture |
 | `GET /alerts/`, `GET /alerts/{id}`, `DELETE /alerts/{id}` | List, read and delete stored alerts |
 
-Example `/analyze/` response:
+Example `/analyze/` response shape (values are illustrative):
 
 ```json
 {
@@ -129,11 +150,28 @@ Example `/analyze/` response:
   "source_ip": "172.17.0.1",
   "destination_ip": "172.17.0.2",
   "protocol": "6",
-  "flows_analyzed": 512
+  "flows_analyzed": 512,
+  "detectors": ["random_forest", "port_scan"],
+  "scans": [
+    {
+      "source_ip": "172.17.0.1",
+      "destination_ip": "172.17.0.2",
+      "protocol": "6",
+      "distinct_ports": 331,
+      "flows": 463,
+      "no_reply_flows": 113,
+      "severity": "anomaly",
+      "score": 1.0
+    }
+  ]
 }
 ```
 
-Severity is `normal` (< 0.3), `suspicious` (< 0.7) or `anomaly` (>= 0.7).
+For Random Forest results, severity is `normal` (< 0.3), `suspicious` (< 0.7) or
+`anomaly` (>= 0.7). For port-scan detections, severity is `suspicious` from 20
+distinct ports and `anomaly` from 100, and `score` / the stored alert's
+`confidence` is a rule score (distinct ports / 100, capped at 1), not a
+probability.
 
 ## Security design
 
@@ -162,13 +200,23 @@ validation, alert storage rules and the login rate limit.
 
 ## Limitations
 
-- **Scans with no reply are missed.** Only 2 of 159,066 Portscan flows in the
-  training file have zero backward packets, and no such flow was flagged in
-  testing (0 of 351). A scan against silently dropping ports would be missed at
-  the flow level.
-- **Narrow validation.** Only SYN scans against one target were tested.
-  TCP-connect, UDP and flood traffic, and high-volume benign traffic, are
-  untested.
+- **Validated narrowly.** One complete live scan (plus an offline replay of it)
+  and a 167-flow benign baseline. TCP-connect, UDP, flood and slow scans, and
+  higher-volume benign traffic, are untested.
+- **Scans where the target never replies are untested.** In the lab, closed
+  ports answer with a reset, so every scan flow has a reply. Only 2 of 159,066
+  Portscan flows in the training file lack a reply, so the Random Forest would
+  be expected to struggle with ports that silently drop packets. The port-count
+  detector is designed to cover this, but it has not been tried against real
+  dropping ports.
+- **The port-count detector is a simple threshold rule.** A scan slower than
+  about 20 ports per 10 seconds, or spread across many source addresses, stays
+  under it, and its thresholds come from one narrow benign baseline.
+- **Live capture needs a large socket buffer.** Capturing through Scapy's
+  default buffer lost about 90% of a port scan. The capture wrapper raises the
+  buffer to 16 MiB, which needs `net.core.rmem_max` set accordingly (see
+  Getting started). Behaviour under sustained high packet rates has not been
+  measured.
 - **Calibrated, not derived.** The packet-length correction constant was tuned
   empirically on one early capture.
 - **Windowed, not streaming.** Detection runs on fixed capture windows, not
@@ -180,9 +228,11 @@ validation, alert storage rules and the login rate limit.
 
 - [ ] React dashboard (login, run analysis, alert table, charts)
 - [ ] CORS limited to the dashboard origin
-- [ ] Per-source aggregate detection (distinct destination ports per window)
+- [x] Per-source aggregate detection (`model/scan_detector.py`)
 - [ ] Continuous monitoring with rolling windows and live alerts
-- [ ] Evaluate TCP-connect, UDP and flood traffic and larger benign captures
+- [ ] Repeat the complete-capture evaluation (3+ runs) and re-run `/analyze` end to end
+- [ ] Test scans of ports that silently drop packets (the port-count detector's main case)
+- [ ] Evaluate slow, TCP-connect, UDP and flood traffic and larger benign captures
 - [ ] Evaluate on other CICIDS 2017 days
 - [ ] CI (tests on every push) and a container image
 
@@ -190,8 +240,8 @@ validation, alert storage rules and the login rate limit.
 
 ```
 api/          FastAPI app: routers, services (capture, analyzer, model registry), models, schemas
-model/        training (detector.py), inference (predict.py), live-capture bridge (live_bridge.py)
-scripts/      scan_test.py (automated test run), score_capture.py (score a capture CSV)
+model/        training (detector.py), inference (predict.py), live-capture bridge (live_bridge.py), scan detector (scan_detector.py)
+scripts/      flowmeter_capture.py (live capture), scan_test.py (automated test run), score_capture.py (score a capture CSV)
 capture/      early Scapy prototype of packet capture and 10-second window features
 notebooks/    feature exploration, model training, live integration experiments
 tests/        pytest suite
