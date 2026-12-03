@@ -1,12 +1,16 @@
 import asyncio
 import os
 import signal
-import shutil
+import sys
 from datetime import datetime
 from pathlib import Path
 
 
 capture_lock = asyncio.Lock()
+
+# Capture runs through our wrapper (not the bare `cicflowmeter` CLI) so the
+# socket buffer is large enough for bursts such as port scans.
+FLOWMETER_SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "flowmeter_capture.py"
 
 # All capture CSVs must live here. Paths are never taken from API requests.
 CAPTURE_DIR = Path("data") / "captures"
@@ -42,15 +46,13 @@ async def run_live_capture(
 
     output_path = ensure_safe_output_path(output_path)
 
-    cicflowmeter_path = shutil.which("cicflowmeter")
-
     print(
-        f"[DEBUG] cicflowmeter_path resolved to: {cicflowmeter_path}",
+        f"[DEBUG] capture command: {sys.executable} {FLOWMETER_SCRIPT}",
         flush=True,
     )
 
-    if cicflowmeter_path is None:
-        raise RuntimeError("cicflowmeter not found in PATH")
+    if not FLOWMETER_SCRIPT.is_file():
+        raise RuntimeError(f"Capture script not found: {FLOWMETER_SCRIPT}")
 
     if os.path.exists(output_path):
         os.remove(output_path)
@@ -62,7 +64,8 @@ async def run_live_capture(
     )
 
     process = await asyncio.create_subprocess_exec(
-        cicflowmeter_path,
+        sys.executable,
+        str(FLOWMETER_SCRIPT),
         "-i",
         interface,
         "-c",
