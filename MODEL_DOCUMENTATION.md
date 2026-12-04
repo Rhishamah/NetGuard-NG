@@ -216,14 +216,20 @@ rather than a failure of the algorithm in general.
   same result (1000 of 1000, median 0.80). A 167-flow benign baseline (HTTP and
   ICMP to the same container) had 0 false positives. This is a single scan
   against one target.
-- **Scans where the target never replies are untested.** Only 2 of 159,066
-  Portscan flows in the Friday file (0.0013%) have zero backward packets, so
-  the model has effectively never seen a scan without replies and would be
-  expected to miss a scan of ports that silently drop packets. A rule-based
-  per-source port-count detector (`model/scan_detector.py`) does not depend on
-  replies and is intended to cover this case; neither has been tested against
-  genuinely dropping ports. (Earlier "no reply" results were artifacts of the
-  lossy capture, not real filtered ports.)
+- **Scans where the target never replies.** Only 2 of 159,066 Portscan flows in
+  the Friday file (0.0013%) have zero backward packets, so the model has
+  effectively never seen a scan without replies. Tested with an iptables DROP
+  rule that makes ports silent: with ports 100-600 dropping, the Random Forest
+  flagged all 499 scan flows that had a reply and none of the 1,002 that did
+  not, in each of three runs; with all 1,000 probed ports dropping, it flagged
+  0 of 2,000 (single run). The rule-based per-source port-count detector
+  (`model/scan_detector.py`) does not depend on replies and flagged the scanning
+  source in every one of these captures (1,000 distinct ports in total).
+  `analyze_capture`, the API's combined verdict logic, run on the saved
+  all-dropped capture returned ATTACK with only the port-count detector firing.
+  This is one target, one scan type and nmap's default timing; slow scans and
+  scans from several sources are untested. (Earlier "no reply" results were
+  artifacts of the lossy capture, not real filtered ports.)
 - **Flow Bytes/s unit fix.** An earlier version of `live_bridge.py` recomputed
   `Flow Bytes/s` with a factor-of-1,000,000 unit error (bytes per microsecond
   instead of per second). It is fixed and unit-tested. It changed nothing on

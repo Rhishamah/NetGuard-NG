@@ -102,10 +102,47 @@ print(pd.Series(rf.predict(X)).value_counts())
 "
 ```
 
-Reference result from the last validated run: 69 of 87 scan-direction flows
-(79%) classified as attack, confidence ~0.82. The undetected remainder were flows
-with zero backward packets (no response from the target), which carry no
-bidirectional signal.
+Reference result: see `EVALUATION.md`. A complete capture of one scan flagged
+1000 of 1000 scan-direction flows (median attack probability about 0.82). The
+lower figures recorded earlier (69 of 87, or 72 to 77%) came from a lossy live
+capture, and the flows that appeared to have no reply were mostly dropped
+packets; see the capture-loss section of `EVALUATION.md`. For a per-direction
+breakdown of a capture, use:
+
+```bash
+uv run python scripts/score_capture.py data/manual_test.csv --mode scan
+uv run python -m model.scan_detector data/manual_test.csv --attacker 172.17.0.1 --target 172.17.0.2
+```
+
+### Scans of ports that drop packets
+
+`scripts/filtered_scan_test.sh` tests the case where the target never replies.
+It adds an iptables DROP rule for a TCP port range inside the target container's
+network namespace, captures one scan on `docker0`, removes the rule, and scores
+the capture with the Random Forest and the port-count detector. Run it as your
+normal user; it asks for sudo itself (`nsenter` and `iptables` change the
+container's rules).
+
+```bash
+scripts/filtered_scan_test.sh data/filtered_scan_01.csv                    # ports 100-600 drop packets
+DROP_RANGE=1:1000 scripts/filtered_scan_test.sh data/filtered_scan_04.csv  # every probed port drops packets
+```
+
+- Use a new output name each run: the script deletes the file it is about to
+  write.
+- Raise `net.core.rmem_max` first (section 1). A lossy capture would look like
+  unanswered probes and invalidate the result.
+- The rule is removed on exit, including on Ctrl+C and errors. To confirm, run
+  `sudo nsenter -t "$(docker inspect -f '{{.State.Pid}}' dvwa)" -n iptables -S INPUT`;
+  it should list no DROP rule for the tested range. If one is left behind,
+  delete it with the command the script prints, or restart the container (the
+  rule lives in its network namespace).
+- Expected nmap summary for ports 100-600: 501 filtered, 498 closed, 1 open
+  (port 80). For `DROP_RANGE=1:1000`: 1000 filtered and no open ports, and the
+  scan takes about 20 seconds.
+- `total_ports` in the detector output should be 1000; a lower value means the
+  capture lost packets.
+- Results are in `EVALUATION.md`.
 
 ---
 
@@ -180,6 +217,8 @@ section 3.
 | Old behaviour after editing code (e.g. `KeyError: 'source_ip'`) | A stale uvicorn is still serving the old code. `sudo ss -ltnp 'sport = :8000'`, check the PID's start time with `ps -o pid,user,lstart,cmd -p PID`, stop it, restart without sudo. |
 | `/token` returns 429 | Login is limited to 5 attempts per minute per address. Wait a minute. |
 | 422 on `/capture/start` or `/analyze` | `interface` must be a real interface name (`ip -br link`). |
+| `filtered_scan_test.sh` says the container has no IP on the default bridge network | The container is on another Docker network. The lab assumes the default bridge (`docker0`, `172.17.0.x`); the script prints the container's networks. |
+| `filtered_scan_test.sh` stops because a matching DROP rule already exists | A previous run was killed before cleanup. Run the removal command it prints, or restart the container. |
 
 Never run `sudo cicflowmeter` or any `sudo` command that writes into `data/`:
 it creates root-owned files that the API process then cannot overwrite.
@@ -194,4 +233,7 @@ it creates root-owned files that the API process then cannot overwrite.
 - Only SYN scans have been validated end to end. TCP-connect, UDP and flood
   traffic are untested, and `/analyze` has not yet been run on benign traffic
   after the `Flow Bytes/s` fix (re-run the baseline).
+- Scans of ports that drop packets have been tested with two drop patterns (see
+  `EVALUATION.md`). The Random Forest alone misses scans where nothing answers;
+  the port-count detector catches them. The all-dropped result is a single run.
 - CORS middleware is needed before the Stage 5 dashboard can call the API.

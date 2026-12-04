@@ -16,6 +16,7 @@ explains why earlier results from this project were revised.**
 | Bridge | `model/live_bridge.py`: column mapping, duration units (s to us), packet-length header correction (40 bytes/packet) |
 | Port-count detector | `model/scan_detector.py`: flags a source/target pair at 20 or more distinct destination ports within 10 s (severity `anomaly` from 100) |
 | Scoring | `scripts/score_capture.py`, `python -m model.scan_detector`, `POST /analyze` |
+| Dropped-port test | `scripts/filtered_scan_test.sh`: an iptables DROP rule inside the target container's network namespace makes a port range silent |
 
 Only scan-direction flows (attacker to target) are counted as scan traffic.
 Reverse-direction replies and multicast chatter (for example SSDP to
@@ -90,16 +91,69 @@ baseline (0 of 167), results were identical with and without the fix, because
 those flows carry almost no payload. No capture with real payload has exercised
 the fix yet.
 
+## Scans of ports that drop packets
+
+Closed ports answer a SYN with a reset, so ordinary lab scans always get replies.
+`scripts/filtered_scan_test.sh` tests the other case. It adds an iptables DROP
+rule for a TCP port range inside the target container's network namespace (the
+rule exists only in the lab container and is removed when the script ends),
+captures one `nmap -sS -p 1-1000` scan on `docker0`, and scores the capture with
+the Random Forest and the port-count detector.
+
+### Half the ports dropping (ports 100-600)
+
+| Run | nmap: filtered / closed / open | Scan flows | RF flagged, with reply | RF flagged, no reply | Median probability (reply / no reply) | Port-count detector |
+|---|---|---|---|---|---|---|
+| 01 | 501 / 498 / 1 | 1501 | 499 / 499 | 0 / 1002 | 0.82 / 0.25 | flagged, 1000 distinct ports, `anomaly` |
+| 02 | 501 / 498 / 1 | 1501 | 499 / 499 | 0 / 1002 | 0.82 / 0.24 | flagged, 1000 distinct ports, `anomaly` |
+| 03 | 501 / 498 / 1 | 1501 | 499 / 499 | 0 / 1002 | 0.83 / 0.24 | flagged, 1000 distinct ports, `anomaly` |
+
+- The Random Forest flagged every flow that had a reply (498 closed ports
+  answering with a reset, plus open port 80) and none of the 1,002 flows without
+  one, in all three runs. This matches the expectation from the training data:
+  almost no Portscan flows in the Friday file lack backward packets.
+- The port-count detector flagged the scanning source in all three runs (1,000
+  distinct ports, the scan falling within about 2 seconds). Its coverage figure
+  counts all flows of a flagged source/target pair as covered, so it shows the
+  scan was detected, not that each unanswered flow was classified individually.
+- Each filtered port produced two flows (1,002 flows from 501 ports), probably
+  nmap retransmitting the unanswered probe from a different source port; this
+  was not checked against a pcap.
+- All 1,000 probed ports appear in each capture, so no probes were lost.
+- The three runs repeat one deterministic setup and gave identical counts, so
+  they show reproducibility, not independent samples.
+- `analyze_capture` (the API's combined verdict), run on the saved capture of
+  run 01, returned `ATTACK` with severity `anomaly` and both detectors
+  (`random_forest`, `port_scan`) listed.
+
+### Every port dropping (ports 1-1000)
+
+| Run | nmap | Scan flows | RF flagged | Median probability | Port-count detector | `analyze_capture` |
+|---|---|---|---|---|---|---|
+| 04 | 1000 filtered, scan took 21 s | 2000 (all without reply) | 0 / 2000 | 0.24 | flagged: 555 distinct ports in the busiest 10 s window, 1,000 in total | `ATTACK`, `anomaly`, detectors: `port_scan` only |
+
+- With nothing answering, the Random Forest flagged none of the scan flows. On
+  its own it would have returned BENIGN for this capture; the port-count
+  detector is what produced the ATTACK verdict.
+- The scan took 21 seconds because unanswered probes are retried, so it spanned
+  more than one 10-second window and the busiest window held 555 of the 1,000
+  ports. A slower scan would put fewer ports in each window.
+- One unrelated UDP flow to the bridge broadcast address (`172.17.255.255`) was
+  also captured; neither detector flagged it (Random Forest probability 0.02).
+- Single run, not repeated.
+
 ## What is not yet shown
 
-- **Scans where the target never replies.** Only 2 of 159,066 Portscan flows in
-  the training file (0.0013%) have zero backward packets, so the Random Forest
-  would be expected to miss a scan of ports that silently drop packets. The
-  port-count detector does not depend on replies and is designed for this case.
-  Neither has been tested against genuinely dropping ports.
+- **Repeatability of the all-dropped scan.** The scan with every probed port
+  dropping packets is a single run. Only two drop patterns (ports 100-600 and
+  ports 1-1000) and nmap's default timing have been tried. Slow scans and scans
+  from several source addresses are expected to evade the port-count detector
+  and have not been tested.
 - **The API path after the capture fix.** `POST /analyze` returned `ATTACK` on
-  the earlier lossy captures; it has not been re-run since the API switched to
-  the wrapper.
+  the earlier lossy captures; it has not been re-run through the HTTP endpoint
+  since the API switched to the wrapper. `analyze_capture` was run directly on
+  two saved dropped-port captures (see above), which does not exercise the
+  endpoint or the live capture step.
 - **Repeatability.** The complete-capture scan result comes from a single run.
 
 ## Threats to validity
@@ -121,6 +175,9 @@ the fix yet.
   corrections rather than an exact derivation.
 - Behaviour of the live capture under sustained high packet rates has not been
   measured; the fix was verified on a 1,000-probe burst.
+- The dropped ports were simulated with an iptables rule on one lab container,
+  with one scan type (SYN) and nmap's default timing, between one attacker and
+  one target.
 
 ## Reproducing
 
@@ -146,13 +203,23 @@ SYN count with the number of distinct ports in the CSV; replaying the pcap with
 `scripts/scan_test.py` automates capture, traffic generation and scoring,
 including TCP-connect scans (`--scan-type connect`).
 
+`scripts/filtered_scan_test.sh` runs the dropped-port scans described above:
+
+```bash
+scripts/filtered_scan_test.sh data/filtered_scan_01.csv                    # ports 100-600 drop packets
+DROP_RANGE=1:1000 scripts/filtered_scan_test.sh data/filtered_scan_04.csv  # every probed port drops packets
+```
+
+Run it as a normal user (it asks for sudo for `nmap`, `nsenter` and `iptables`),
+use a new output file name each time (the script deletes the file it is about to
+write), and raise `net.core.rmem_max` first so the capture does not lose packets.
+
 ## Next evaluation steps
 
 1. Repeat the complete-capture scan at least three times and report the range.
 2. Re-run `POST /analyze` end to end with the wrapper-based capture.
-3. Scan ports that silently drop packets (for example with a DROP rule added in
-   the target container's network namespace) and compare the Random Forest with
-   the port-count detector.
+3. Done for two drop patterns (see "Scans of ports that drop packets"). Still
+   to do: repeat the all-dropped scan, and try other drop patterns.
 4. Slow scans (`nmap -T2`, `-T1`) to find where the port-count detector stops
    seeing them, and TCP-connect and UDP scans. TCP-connect scans use a new
    source port per connection, so reverse-direction pairs may need the

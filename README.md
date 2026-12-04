@@ -203,12 +203,13 @@ validation, alert storage rules and the login rate limit.
 - **Validated narrowly.** One complete live scan (plus an offline replay of it)
   and a 167-flow benign baseline. TCP-connect, UDP, flood and slow scans, and
   higher-volume benign traffic, are untested.
-- **Scans where the target never replies are untested.** In the lab, closed
-  ports answer with a reset, so every scan flow has a reply. Only 2 of 159,066
-  Portscan flows in the training file lack a reply, so the Random Forest would
-  be expected to struggle with ports that silently drop packets. The port-count
-  detector is designed to cover this, but it has not been tried against real
-  dropping ports.
+- **The Random Forest misses scans where nothing answers.** Only 2 of 159,066
+  Portscan flows in the training file lack a reply. With an iptables DROP rule
+  making probed ports silent, the Random Forest flagged the flows that got a
+  reply but none of the flows that did not, and none at all when every port was
+  silent (single run). The port-count detector flagged the scan in every case,
+  and the API's combined verdict returned ATTACK on the all-silent capture
+  through the detector alone. Tested with one scan type against one lab target.
 - **The port-count detector is a simple threshold rule.** A scan slower than
   about 20 ports per 10 seconds, or spread across many source addresses, stays
   under it, and its thresholds come from one narrow benign baseline.
@@ -231,7 +232,7 @@ validation, alert storage rules and the login rate limit.
 - [x] Per-source aggregate detection (`model/scan_detector.py`)
 - [ ] Continuous monitoring with rolling windows and live alerts
 - [ ] Repeat the complete-capture evaluation (3+ runs) and re-run `/analyze` end to end
-- [ ] Test scans of ports that silently drop packets (the port-count detector's main case)
+- [x] Test scans of ports that silently drop packets (`scripts/filtered_scan_test.sh`; see `EVALUATION.md`)
 - [ ] Evaluate slow, TCP-connect, UDP and flood traffic and larger benign captures
 - [ ] Evaluate on other CICIDS 2017 days
 - [ ] CI (tests on every push) and a container image
@@ -241,7 +242,7 @@ validation, alert storage rules and the login rate limit.
 ```
 api/          FastAPI app: routers, services (capture, analyzer, model registry), models, schemas
 model/        training (detector.py), inference (predict.py), live-capture bridge (live_bridge.py), scan detector (scan_detector.py)
-scripts/      flowmeter_capture.py (live capture), scan_test.py (automated test run), score_capture.py (score a capture CSV)
+scripts/      flowmeter_capture.py (live capture), scan_test.py (automated test run), filtered_scan_test.sh (scans of ports that drop packets), score_capture.py (score a capture CSV)
 capture/      early Scapy prototype of packet capture and 10-second window features
 notebooks/    feature exploration, model training, live integration experiments
 tests/        pytest suite

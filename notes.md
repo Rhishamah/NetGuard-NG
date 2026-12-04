@@ -179,3 +179,29 @@ Details and tables are in `EVALUATION.md`. In short:
 - **Note on `data/manual_test.csv`:** a later, larger, lossy capture (451
   scan-direction flows, 345 flagged), not the original 87-flow calibration
   capture.
+
+---
+
+## Update: scans of ports that drop packets
+
+Details and tables are in `EVALUATION.md`.
+
+- **The "expected weakness" is now measured.** With an iptables DROP rule inside
+  the DVWA container (`scripts/filtered_scan_test.sh`), the Random Forest flagged
+  every scan flow that received a reply and none of the flows that did not, in
+  three runs with ports 100-600 dropping, and 0 of 2,000 flows in a single run
+  with every probed port dropping. The port-count detector flagged the scanning
+  source in all four, and `analyze_capture` run on the saved all-dropped capture
+  returned ATTACK through the detector alone.
+- **Counts are per flow, not per port.** An unanswered probe is retried, so each
+  dropped port produced two flows (1,002 flows from 501 ports). This is probably
+  nmap retransmitting from a different source port; it was not checked against a
+  pcap.
+- **The detector's window matters.** The all-dropped scan took 21 s, so the
+  busiest 10 s window held 555 of the 1,000 ports. A slower scan would put fewer
+  ports in each window.
+- **Script gotcha:** `filtered_scan_test.sh` first read the container IP from
+  `.NetworkSettings.IPAddress`, probably a field newer Docker versions no longer
+  provide (not confirmed), and reported "not running" when the lookup failed. It
+  now reads the IP from the `bridge` network entry and says when the container is
+  running but not on the default bridge.
